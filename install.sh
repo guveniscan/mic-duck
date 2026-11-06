@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds mic-duck and installs it as a LaunchAgent that starts at login.
-# Any arguments are passed to mic-duck, e.g. ./install.sh --level 0 --delay 2
+# Any arguments are saved as settings, e.g. ./install.sh --level 0 --delay 2
 set -euo pipefail
 
 LABEL="com.github.guveniscan.mic-duck"
@@ -20,14 +20,8 @@ echo "Building..."
 mkdir -p "$BIN_DIR"
 swiftc -O main.swift -o "$BIN"
 
-# Validate the arguments before installing: parsing stops at --help, so bad
-# arguments fail here instead of crash-looping under launchd.
-"$BIN" "$@" --help >/dev/null
-
-args_xml="        <string>$BIN</string>"
-for arg in "$@"; do
-    args_xml+=$'\n'"        <string>$arg</string>"
-done
+# Save any settings (and validate them) before installing.
+"$BIN" "$@" --set
 
 mkdir -p "$(dirname "$PLIST")"
 cat > "$PLIST" <<EOF
@@ -39,12 +33,15 @@ cat > "$PLIST" <<EOF
     <string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
-$args_xml
+        <string>$BIN</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>$LOG</string>
     <key>StandardErrorPath</key>
@@ -54,7 +51,8 @@ $args_xml
 EOF
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+launchctl enable "gui/$(id -u)/$LABEL"
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
-echo "Installed. mic-duck is running and will start at login."
+echo "Installed. mic-duck is in your menu bar and will start at login."
 echo "Log: $LOG"

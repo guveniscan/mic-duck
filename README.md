@@ -5,6 +5,7 @@ Turns your Mac's volume down while your microphone is in use, and back up when y
 Built for talking to voice-driven tools (dictation, coding assistants, voice chat) with a video or music playing in the background. While you speak, the background audio drops to a murmur, so it doesn't distract you or leak into your mic. A second after you stop, your volume comes back.
 
 - Reacts to **any** app using the mic: no per-app setup.
+- Lives in the menu bar: see its state, pause it, pick a level.
 - Restores your previous volume afterwards. If you change the volume yourself while it's lowered, your choice is kept.
 - One small Swift file, no dependencies, nothing but Apple's Core Audio.
 
@@ -18,11 +19,26 @@ cd mic-duck
 ./install.sh
 ```
 
-This builds `~/.local/bin/mic-duck` and registers it to start at login.
+This builds `~/.local/bin/mic-duck`, starts it, and registers it to start at login. A microphone icon appears in the menu bar.
+
+## Menu bar
+
+| Icon | Meaning |
+|---|---|
+| Mic outline | Watching the microphone |
+| Filled mic | Mic is on, volume lowered |
+| Mic with a slash | Paused |
+
+From the menu you can:
+
+- **Pause for 1 hour**, or **Pause** until you resume (for example, on a call where you want to hear the video)
+- Choose the **volume while talking**: Mute, 0.5%, 1%, 2%, 5%, 10% or 20%
+- Turn **Start at Login** on or off
+- **Quit** (it starts again at your next login if Start at Login is on)
 
 ## Settings
 
-Pass options to `install.sh` (run it again to change them):
+Settings chosen in the menu are remembered. You can also set them when installing:
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -32,6 +48,7 @@ Pass options to `install.sh` (run it again to change them):
 ```sh
 ./install.sh --level 0          # mute completely while talking
 ./install.sh --level 5 --delay 2
+./install.sh --level 3          # any value, not just the ones in the menu
 ```
 
 Why so low by default? macOS volume isn't linear: the bottom of the slider is still clearly audible. 0.5% sounds like voices behind a closed door: you can tell something is playing, but it doesn't pull your attention. Very low values may round to silence on some audio devices; if so, try 1–2%.

@@ -67,7 +67,7 @@ func log(_ msg: String) {
     fflush(stdout)
 }
 
-func pct(_ v: Float32) -> String { String(format: "%g%%", (Double(v) * 1000).rounded() / 10) }
+func pct(_ v: Float32) -> String { String(format: "%g%%", (Double(v) * 10000).rounded() / 100) }
 
 // MARK: - Core Audio
 
@@ -252,7 +252,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     let ducker: Ducker
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let levels: [(title: String, percent: Double)] = [
-        ("Mute", 0), ("0.5%", 0.5), ("1%", 1), ("2%", 2), ("5%", 5), ("10%", 10), ("20%", 20),
+        ("Mute", 0), ("0.1%", 0.1), ("0.5%", 0.5), ("1%", 1), ("2%", 2), ("5%", 5), ("10%", 10), ("20%", 20),
     ]
 
     init(ducker: Ducker) {
@@ -305,7 +305,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             let mi = action(l.title, #selector(chooseLevel(_:)))
             mi.tag = i
             mi.indentationLevel = 1
-            if l.percent == current { mi.state = .on; matched = true }
+            if abs(l.percent - current) < 0.001 { mi.state = .on; matched = true }
             menu.addItem(mi)
         }
         if !matched {

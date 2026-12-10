@@ -32,7 +32,7 @@ This builds `~/.local/bin/mic-duck`, starts it, and registers it to start at log
 From the menu you can:
 
 - **Pause for 1 hour**, or **Pause** until you resume (for example, on a call where you want to hear the video)
-- Choose the **volume while talking**: Mute, 0.5%, 1%, 2%, 5%, 10% or 20%
+- Choose the **volume while talking**: Mute, 0.1%, 0.5%, 1%, 2%, 5%, 10% or 20%
 - Turn **Start at Login** on or off
 - **Quit** (it starts again at your next login if Start at Login is on)
 

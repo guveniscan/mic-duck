@@ -29,7 +29,9 @@ This builds `~/.local/bin/mic-duck`, starts it, and registers it to start at log
 | Filled mic | Mic is on, volume lowered |
 | Mic with a slash | Paused |
 
-From the menu you can:
+The menu lists the apps that have the mic open. Click one to **ignore** it, so its mic use no longer lowers the volume (click again to stop ignoring it). The input level meter in System Settings → Sound is ignored by default, because it keeps the mic open for as long as that pane is showing.
+
+From the menu you can also:
 
 - **Pause for 1 hour**, or **Pause** until you resume (for example, on a call where you want to hear the video)
 - Choose the **volume while talking**: Mute, 0.1%, 0.5%, 1%, 2%, 5%, 10% or 20%
@@ -63,7 +65,9 @@ Why so low by default? macOS volume isn't linear: the bottom of the slider is st
 
 - **The whole system volume is lowered**, not just the app playing in the background. macOS has no built-in per-app volume control.
 - **Bluetooth headsets (e.g. AirPods)** switch to a lower-quality call mode when the mic opens. That's macOS, not mic-duck.
-- **If your volume stays low**, some app is keeping the mic open (look for the orange dot in the menu bar).
+- **If your volume stays low**, some app is keeping the mic open. The menu shows which one; ignore it if it isn't you talking.
+- **Switching output** (plugging in headphones, changing speakers) while the volume is lowered gives the old device its volume back and lowers the new one.
+- Per-app detection needs macOS 14.2 or later. On older versions mic-duck reacts to the default input device being in use, and can't ignore apps.
 - Activity is logged to `~/Library/Logs/mic-duck.log`.
 
 ## License

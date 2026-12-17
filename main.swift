@@ -31,6 +31,12 @@ enum Settings {
         get { defaults.object(forKey: "delay") as? Double ?? 1.0 }
         set { defaults.set(newValue, forKey: "delay") }
     }
+    // Bundle IDs of apps whose mic use doesn't count. By default, the input level meter in
+    // System Settings > Sound, which keeps the mic open for as long as the pane is showing.
+    static var ignoredApps: Set<String> {
+        get { Set(defaults.stringArray(forKey: "ignoredApps") ?? ["com.apple.Sound-Settings.extension"]) }
+        set { defaults.set(newValue.sorted(), forKey: "ignoredApps") }
+    }
 }
 
 func fail(_ msg: String) -> Never {
@@ -98,11 +104,62 @@ func getVolume(_ device: AudioDeviceID) -> Float32? {
     return AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &vol) == noErr ? vol : nil
 }
 
-func setVolume(_ device: AudioDeviceID, _ vol: Float32) {
+@discardableResult
+func setVolume(_ device: AudioDeviceID, _ vol: Float32) -> Bool {
     var addr = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyScopeOutput)
     var v = vol
     let err = AudioObjectSetPropertyData(device, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
-    if err != noErr { log("failed to set volume (err \(err))") }
+    if err != noErr { log("failed to set volume on output device \(device) (err \(err))") }
+    return err == noErr
+}
+
+func objectList(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> [AudioObjectID]? {
+    var addr = address(selector)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(object, &addr, 0, nil, &size) == noErr else { return nil }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &ids) == noErr else { return nil }
+    return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+}
+
+func uint32Property(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+    var addr = address(selector)
+    var value: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &value) == noErr ? value : nil
+}
+
+func stringProperty(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    var addr = address(selector)
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(object, &addr, 0, nil, &size, &value) == noErr, let v = value else { return nil }
+    return v.takeRetainedValue() as String
+}
+
+// An app that currently has a microphone open.
+struct MicHolder {
+    let pid: pid_t
+    let bundleID: String?
+    let name: String
+    var ignored: Bool { bundleID.map(Settings.ignoredApps.contains) ?? false }
+}
+
+let friendlyNames = ["com.apple.Sound-Settings.extension": "System Settings (Sound)"]
+
+// Apps with any input device open, from Core Audio's per-process objects (macOS 14.2+).
+// Returns nil where that isn't available.
+func micHolders() -> [MicHolder]? {
+    guard let processes = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) else { return nil }
+    return processes.compactMap { p in
+        guard uint32Property(p, kAudioProcessPropertyIsRunningInput) ?? 0 != 0,
+              let pid = uint32Property(p, kAudioProcessPropertyPID).map({ pid_t(bitPattern: $0) }) else { return nil }
+        let bundleID = stringProperty(p, kAudioProcessPropertyBundleID).flatMap { $0.isEmpty ? nil : $0 }
+        let name = bundleID.flatMap { friendlyNames[$0] }
+            ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+            ?? bundleID ?? "process \(pid)"
+        return MicHolder(pid: pid, bundleID: bundleID, name: name)
+    }
 }
 
 // MARK: - Ducking
@@ -110,7 +167,10 @@ func setVolume(_ device: AudioDeviceID, _ vol: Float32) {
 // Everything runs on the main queue so the menu can read state directly.
 final class Ducker {
     var inputDevice: AudioDeviceID?
-    var listener: AudioObjectPropertyListenerBlock?
+    var inputListener: AudioObjectPropertyListenerBlock?
+    var processListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    // Apps with the mic open, including ignored ones; nil if this macOS can't tell.
+    var holders: [MicHolder]?
     // Set while ducked: the output device we lowered, its original volume, and the level we set.
     var ducked: (device: AudioDeviceID, original: Float32, applied: Float32)?
     var pendingRestore: DispatchWorkItem?
@@ -121,33 +181,72 @@ final class Ducker {
     var isPaused: Bool { pausedUntil.map { $0 > Date() } ?? false }
     var level: Float32 { Float32(Settings.level / 100) }
 
+    // The mic counts as on when an app that isn't ignored has it open. Where per-app
+    // information isn't available, fall back to "the default input device is running".
+    var micInUse: Bool {
+        if let holders { return holders.contains { !$0.ignored } }
+        return inputDevice.map(isRunningSomewhere) ?? false
+    }
+
     func start() {
-        var addr = address(kAudioHardwarePropertyDefaultInputDevice)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { [weak self] _, _ in
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var inputAddr = address(kAudioHardwarePropertyDefaultInputDevice)
+        AudioObjectAddPropertyListenerBlock(system, &inputAddr, .main) { [weak self] _, _ in
             self?.attachToDefaultInput()
         }
+        var outputAddr = address(kAudioHardwarePropertyDefaultOutputDevice)
+        AudioObjectAddPropertyListenerBlock(system, &outputAddr, .main) { [weak self] _, _ in
+            self?.outputChanged()
+        }
+        var processesAddr = address(kAudioHardwarePropertyProcessObjectList)
+        AudioObjectAddPropertyListenerBlock(system, &processesAddr, .main) { [weak self] _, _ in
+            self?.watchProcesses()
+            self?.update()
+        }
+        watchProcesses()
         attachToDefaultInput()
     }
 
     func attachToDefaultInput() {
-        if let old = inputDevice, let l = listener {
+        if let old = inputDevice, let l = inputListener {
             var addr = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
             AudioObjectRemovePropertyListenerBlock(old, &addr, .main, l)
         }
         inputDevice = defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
-        guard let dev = inputDevice else { log("no default input device"); return }
+        guard let dev = inputDevice else { log("no default input device"); update(); return }
         let l: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.update() }
-        listener = l
+        inputListener = l
         var addr = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
         AudioObjectAddPropertyListenerBlock(dev, &addr, .main, l)
         log("watching input device \(dev)")
         update()
     }
 
+    // Listens to every audio process for it starting or stopping input, so a second app opening
+    // the mic is noticed even when another app already has it open.
+    func watchProcesses() {
+        guard let processes = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) else { return }
+        let current = Set(processes)
+        var addr = address(kAudioProcessPropertyIsRunningInput)
+        for (p, l) in processListeners where !current.contains(p) {
+            AudioObjectRemovePropertyListenerBlock(p, &addr, .main, l)  // fails harmlessly if the process is gone
+            processListeners[p] = nil
+        }
+        for p in current where processListeners[p] == nil {
+            let l: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.update() }
+            if AudioObjectAddPropertyListenerBlock(p, &addr, .main, l) == noErr { processListeners[p] = l }
+        }
+    }
+
     func update() {
         defer { onChange() }
-        guard let dev = inputDevice, !isPaused else { return }
-        if isRunningSomewhere(dev) {
+        let before = Set((holders ?? []).map(\.pid))
+        holders = micHolders()
+        if let holders, Set(holders.map(\.pid)) != before {
+            log("mic in use by: \(holders.isEmpty ? "nobody" : describe(holders))")
+        }
+        guard !isPaused else { return }
+        if micInUse {
             pendingRestore?.cancel()
             pendingRestore = nil
             duck()
@@ -162,6 +261,10 @@ final class Ducker {
         }
     }
 
+    func describe(_ hs: [MicHolder]) -> String {
+        hs.map { $0.ignored ? "\($0.name) (ignored)" : $0.name }.joined(separator: ", ")
+    }
+
     func duck() {
         guard ducked == nil,
               let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice),
@@ -169,7 +272,7 @@ final class Ducker {
         let target = min(current, level)
         ducked = (out, current, target)
         setVolume(out, target)
-        log("mic on: volume \(pct(current)) -> \(pct(target))")
+        log("mic on: volume \(pct(current)) -> \(pct(target)) on output device \(out)")
     }
 
     func restore() {
@@ -177,13 +280,29 @@ final class Ducker {
         pendingRestore = nil
         guard let d = ducked else { return }
         ducked = nil
-        // If the user changed the volume while ducked, respect their choice.
+        putBack(d, "mic off")
+    }
+
+    // Restores a device's volume, unless the user changed it while it was lowered.
+    func putBack(_ d: (device: AudioDeviceID, original: Float32, applied: Float32), _ why: String) {
         if let now = getVolume(d.device), abs(now - d.applied) > 0.01 {
-            log("mic off: volume changed manually to \(pct(now)), leaving it")
+            log("\(why): volume changed manually to \(pct(now)), leaving it")
             return
         }
-        setVolume(d.device, d.original)
-        log("mic off: volume restored to \(pct(d.original))")
+        if setVolume(d.device, d.original) { log("\(why): volume restored to \(pct(d.original))") }
+    }
+
+    // Sound moved to another output (headphones plugged in, speakers switched) while ducked:
+    // give the old device its volume back and lower the new one.
+    func outputChanged() {
+        defer { onChange() }
+        guard let d = ducked,
+              let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice), out != d.device else { return }
+        pendingRestore?.cancel()
+        pendingRestore = nil
+        ducked = nil
+        putBack(d, "output device changed to \(out)")
+        if !isPaused, micInUse { duck() }
     }
 
     // Re-applies a newly chosen level if we're currently ducked.
@@ -193,6 +312,14 @@ final class Ducker {
         ducked = (d.device, d.original, target)
         setVolume(d.device, target)
         log("level changed: volume -> \(pct(target))")
+    }
+
+    func toggleIgnored(_ bundleID: String) {
+        var ignored = Settings.ignoredApps
+        if ignored.remove(bundleID) == nil { ignored.insert(bundleID) }
+        Settings.ignoredApps = ignored
+        log("\(ignored.contains(bundleID) ? "ignoring" : "no longer ignoring") \(bundleID)")
+        update()
     }
 
     func pause(for duration: TimeInterval?) {
@@ -288,6 +415,23 @@ final class MenuBar: NSObject, NSMenuDelegate {
             status = "Watching the microphone"
         }
         menu.addItem(NSMenuItem(title: status, action: nil, keyEquivalent: ""))
+
+        // Which apps have the mic open. Clicking one toggles whether it's ignored.
+        if let holders = ducker.holders, !holders.isEmpty {
+            menu.addItem(NSMenuItem(title: "Mic in Use By", action: nil, keyEquivalent: ""))
+            for h in holders {
+                let mi = NSMenuItem(title: h.ignored ? "\(h.name) (ignored)" : h.name, action: nil, keyEquivalent: "")
+                mi.indentationLevel = 1
+                if let id = h.bundleID {
+                    mi.action = #selector(toggleIgnored(_:))
+                    mi.target = self
+                    mi.representedObject = id
+                    mi.toolTip = h.ignored ? "Click to stop ignoring this app: its mic use will lower the volume"
+                                           : "Click to ignore this app: its mic use won't lower the volume"
+                }
+                menu.addItem(mi)
+            }
+        }
         menu.addItem(.separator())
 
         if ducker.isPaused {
@@ -338,6 +482,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         Settings.level = levels[sender.tag].percent
         log("level set to \(levels[sender.tag].title)")
         ducker.levelChanged()
+    }
+
+    @objc func toggleIgnored(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { ducker.toggleIgnored(id) }
     }
 
     @objc func toggleLogin() { LoginItem.setEnabled(!LoginItem.isEnabled) }

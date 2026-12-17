@@ -227,7 +227,11 @@ final class Ducker {
     func watchProcesses() {
         guard let processes = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) else { return }
         let current = Set(processes)
-        var addr = address(kAudioProcessPropertyIsRunningInput)
+        // A listener for kAudioProcessPropertyIsRunningInput alone is never called when an app stops
+        // input without exiting, so listen to every property of the process and re-check on any change.
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertySelectorWildcard,
+                                              mScope: kAudioObjectPropertyScopeWildcard,
+                                              mElement: kAudioObjectPropertyElementWildcard)
         for (p, l) in processListeners where !current.contains(p) {
             AudioObjectRemovePropertyListenerBlock(p, &addr, .main, l)  // fails harmlessly if the process is gone
             processListeners[p] = nil

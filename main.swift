@@ -174,6 +174,22 @@ final class Ducker {
     // Set while ducked: the output device we lowered, its original volume, and the level we set.
     var ducked: (device: AudioDeviceID, original: Float32, applied: Float32)?
     var pendingRestore: DispatchWorkItem?
+    // Set while ducked once the user changes the volume themselves; it's then left as they set it.
+    var userOverrode = false
+    // Just after restoring: the volume to keep if the output switches mode right after.
+    var restoring: (device: AudioDeviceID, volume: Float32, until: Date)?
+
+    // The default output, watched for volume and format changes. A Bluetooth headset switches
+    // between a music mode and a headset mode when its mic opens or closes; the switch changes the
+    // device's sample rate or channels, and each mode keeps its own volume, so the volume jumps.
+    var output: AudioDeviceID?
+    var outputListeners: [(selector: AudioObjectPropertySelector, block: AudioObjectPropertyListenerBlock)] = []
+    var lastReconfig = Date.distantPast
+    let reconfigWindow: TimeInterval = 3  // volume changes this soon after a switch are the system's
+    // The volume the user last chose on the output, so a mode switch's volume isn't taken as theirs.
+    var userVolume: (device: AudioDeviceID, volume: Float32)?
+    var inReconfig: Bool { Date().timeIntervalSince(lastReconfig) < reconfigWindow }
+
     var pausedUntil: Date?  // .distantFuture means paused until resumed
     var pauseTimer: Timer?
     var onChange: () -> Void = {}
@@ -198,6 +214,7 @@ final class Ducker {
         AudioObjectAddPropertyListenerBlock(system, &outputAddr, .main) { [weak self] _, _ in
             self?.outputChanged()
         }
+        watchOutput()
         var processesAddr = address(kAudioHardwarePropertyProcessObjectList)
         AudioObjectAddPropertyListenerBlock(system, &processesAddr, .main) { [weak self] _, _ in
             self?.watchProcesses()
@@ -242,6 +259,91 @@ final class Ducker {
         }
     }
 
+    func watchOutput() {
+        let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
+        guard out != output else { return }
+        var addr = AudioObjectPropertyAddress(mSelector: 0, mScope: kAudioObjectPropertyScopeWildcard,
+                                              mElement: kAudioObjectPropertyElementWildcard)
+        if let old = output {
+            for l in outputListeners {
+                addr.mSelector = l.selector
+                AudioObjectRemovePropertyListenerBlock(old, &addr, .main, l.block)
+            }
+        }
+        outputListeners = []
+        output = out
+        userVolume = nil
+        guard let out else { return }
+        userVolume = getVolume(out).map { (out, $0) }
+        let watch: [(AudioObjectPropertySelector, () -> Void)] = [
+            (kAudioHardwareServiceDeviceProperty_VirtualMainVolume, { [weak self] in self?.volumeChanged() }),
+            (kAudioDevicePropertyNominalSampleRate, { [weak self] in self?.formatChanged() }),
+            (kAudioDevicePropertyStreamConfiguration, { [weak self] in self?.formatChanged() }),
+        ]
+        for (selector, handler) in watch {
+            addr.mSelector = selector
+            let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
+            if AudioObjectAddPropertyListenerBlock(out, &addr, .main, block) == noErr {
+                outputListeners.append((selector, block))
+            }
+        }
+    }
+
+    func formatChanged() {
+        lastReconfig = Date()
+        if let out = output {
+            var addr = address(kAudioDevicePropertyNominalSampleRate)
+            var rate: Float64 = 0
+            var size = UInt32(MemoryLayout<Float64>.size)
+            AudioObjectGetPropertyData(out, &addr, 0, nil, &size, &rate)
+            log("output format changed (\(Int(rate)) Hz), volume now \(getVolume(out).map(pct) ?? "?")")
+        }
+        // The new mode's volume lands just after the switch, sometimes a second or two later;
+        // then set the one we want.
+        for t in [0.3, 1.0, 2.0, 2.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.enforce() }
+        }
+    }
+
+    // After a mode switch, sets the volume we want: lowered while ducked, or the restored
+    // volume just after a restore. Leaves it alone once the user has changed it.
+    func enforce() {
+        guard let out = output, let now = getVolume(out) else { return }
+        // The mic was released and the headset went back to music mode: restore now rather
+        // than lowering the volume again until the restore delay runs out.
+        if ducked != nil, pendingRestore != nil, !micInUse {
+            restore()
+            onChange()
+            return
+        }
+        let want: Float32
+        if let d = ducked, d.device == out, !userOverrode {
+            want = d.applied
+        } else if let r = restoring, r.device == out, r.until > Date() {
+            want = r.volume
+        } else {
+            return
+        }
+        guard abs(now - want) > 0.001 else { return }
+        if setVolume(out, want) { log("output switched mode: volume \(pct(now)) -> \(pct(want))") }
+    }
+
+    // Tells the user's own volume changes apart from ours and from mode switches.
+    func volumeChanged() {
+        guard let out = output, let now = getVolume(out) else { return }
+        guard !inReconfig else { log("volume changed to \(pct(now)) by output mode switch"); return }
+        if let d = ducked, d.device == out {
+            if !userOverrode, abs(now - d.applied) > 0.01 {
+                userOverrode = true
+                log("volume changed manually to \(pct(now)) while lowered, leaving it")
+            }
+        } else {
+            if let u = userVolume, abs(now - u.volume) > 0.01 { log("volume changed to \(pct(now))") }
+            userVolume = (out, now)
+            if let r = restoring, abs(now - r.volume) > 0.01 { restoring = nil }
+        }
+    }
+
     func update() {
         defer { onChange() }
         let before = Set((holders ?? []).map(\.pid))
@@ -261,7 +363,9 @@ final class Ducker {
                 self?.onChange()
             }
             pendingRestore = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + Settings.delay, execute: work)
+            // A mode switch can briefly stop the mic; give it time to come back.
+            let delay = Settings.delay + (inReconfig ? reconfigWindow : 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
@@ -273,8 +377,13 @@ final class Ducker {
         guard ducked == nil,
               let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice),
               let current = getVolume(out) else { return }
-        let target = min(current, level)
-        ducked = (out, current, target)
+        // If the output already switched mode for the mic, `current` is that mode's volume,
+        // not the one the user was listening at.
+        let original = userVolume.flatMap { $0.device == out ? $0.volume : nil } ?? current
+        let target = min(original, level)
+        ducked = (out, original, target)
+        userOverrode = false
+        restoring = nil
         setVolume(out, target)
         log("mic on: volume \(pct(current)) -> \(pct(target)) on output device \(out)")
     }
@@ -288,18 +397,26 @@ final class Ducker {
     }
 
     // Restores a device's volume, unless the user changed it while it was lowered.
+    // (Volume jumps from an output mode switch don't count as the user changing it.)
     func putBack(_ d: (device: AudioDeviceID, original: Float32, applied: Float32), _ why: String) {
-        if let now = getVolume(d.device), abs(now - d.applied) > 0.01 {
-            log("\(why): volume changed manually to \(pct(now)), leaving it")
+        if userOverrode {
+            userOverrode = false
+            log("\(why): volume was changed manually, leaving it")
             return
         }
-        if setVolume(d.device, d.original) { log("\(why): volume restored to \(pct(d.original))") }
+        if d.device == output { userVolume = (d.device, d.original) }
+        if setVolume(d.device, d.original) {
+            log("\(why): volume restored to \(pct(d.original))")
+            // A headset switching back to music mode right after would bring back that mode's volume.
+            restoring = (d.device, d.original, Date().addingTimeInterval(5))
+        }
     }
 
     // Sound moved to another output (headphones plugged in, speakers switched) while ducked:
     // give the old device its volume back and lower the new one.
     func outputChanged() {
         defer { onChange() }
+        watchOutput()
         guard let d = ducked,
               let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice), out != d.device else { return }
         pendingRestore?.cancel()
@@ -311,7 +428,7 @@ final class Ducker {
 
     // Re-applies a newly chosen level if we're currently ducked.
     func levelChanged() {
-        guard let d = ducked, let now = getVolume(d.device), abs(now - d.applied) <= 0.01 else { return }
+        guard let d = ducked, !userOverrode else { return }
         let target = min(d.original, level)
         ducked = (d.device, d.original, target)
         setVolume(d.device, target)

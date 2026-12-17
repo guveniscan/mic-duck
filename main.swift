@@ -377,6 +377,69 @@ enum LoginItem {
     }
 }
 
+// MARK: - Icon
+
+// A rubber duck, drawn in a 100x100 box (y up, facing right): an outline while watching,
+// filled while the volume is lowered, and slashed while paused.
+func duckIcon(filled: Bool, slashed: Bool, size: CGFloat = 18) -> NSImage {
+    let body = CGMutablePath()
+    body.move(to: CGPoint(x: 8, y: 60))  // tail tip
+    body.addCurve(to: CGPoint(x: 30, y: 14), control1: CGPoint(x: 4, y: 38), control2: CGPoint(x: 12, y: 16))
+    body.addLine(to: CGPoint(x: 68, y: 14))
+    body.addCurve(to: CGPoint(x: 90, y: 40), control1: CGPoint(x: 84, y: 14), control2: CGPoint(x: 92, y: 26))
+    body.addCurve(to: CGPoint(x: 62, y: 52), control1: CGPoint(x: 88, y: 50), control2: CGPoint(x: 74, y: 53))
+    body.addLine(to: CGPoint(x: 32, y: 48))
+    body.addCurve(to: CGPoint(x: 8, y: 60), control1: CGPoint(x: 22, y: 47), control2: CGPoint(x: 14, y: 54))
+    body.closeSubpath()
+    let head = CGPath(ellipseIn: CGRect(x: 46, y: 48, width: 36, height: 36), transform: nil)
+    let beak = CGMutablePath()
+    beak.move(to: CGPoint(x: 76, y: 72))
+    beak.addCurve(to: CGPoint(x: 97, y: 63), control1: CGPoint(x: 88, y: 74), control2: CGPoint(x: 97, y: 69))
+    beak.addCurve(to: CGPoint(x: 76, y: 58), control1: CGPoint(x: 97, y: 58), control2: CGPoint(x: 88, y: 56))
+    beak.closeSubpath()
+    let duck = body.union(head).union(beak)
+    let eye = CGRect(x: 63, y: 67, width: 8, height: 8)
+    let wing = CGMutablePath()
+    wing.move(to: CGPoint(x: 34, y: 36))
+    wing.addQuadCurve(to: CGPoint(x: 62, y: 34), control: CGPoint(x: 50, y: 22))
+
+    let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { _ in
+        guard let c = NSGraphicsContext.current?.cgContext else { return false }
+        c.scaleBy(x: size / 100, y: size / 100)
+        c.setFillColor(.black)
+        c.setStrokeColor(.black)
+        c.setLineCap(.round)
+        c.setLineJoin(.round)
+        if filled {
+            c.addPath(duck)
+            c.fillPath()
+            c.setBlendMode(.clear)  // eye and wing cut out of the fill
+            c.fillEllipse(in: eye)
+        } else {
+            c.setLineWidth(8)
+            c.addPath(duck)
+            c.strokePath()
+            c.fillEllipse(in: eye)
+        }
+        c.setLineWidth(7)
+        c.addPath(wing)
+        c.strokePath()
+        c.setBlendMode(.normal)
+        if slashed {  // with a gap around the slash, like Apple's slashed symbols
+            let from = CGPoint(x: 6, y: 94), to = CGPoint(x: 94, y: 6)
+            c.setBlendMode(.clear)
+            c.setLineWidth(20)
+            c.move(to: from); c.addLine(to: to); c.strokePath()
+            c.setBlendMode(.normal)
+            c.setLineWidth(8)
+            c.move(to: from); c.addLine(to: to); c.strokePath()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 // MARK: - Menu bar
 
 final class MenuBar: NSObject, NSMenuDelegate {
@@ -395,12 +458,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         updateIcon()
     }
 
+    // A duck rather than a mic, so it isn't mistaken for macOS's own microphone indicator.
     func updateIcon() {
-        let (symbol, tip) = ducker.isPaused ? ("mic.slash", "mic-duck: paused")
-            : ducker.ducked != nil ? ("mic.fill", "mic-duck: mic on, volume lowered")
-            : ("mic", "mic-duck: watching the microphone")
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
-        image?.isTemplate = true
+        let tip = ducker.isPaused ? "mic-duck: paused"
+            : ducker.ducked != nil ? "mic-duck: mic on, volume lowered"
+            : "mic-duck: watching the microphone"
+        let image = duckIcon(filled: ducker.ducked != nil && !ducker.isPaused, slashed: ducker.isPaused)
+        image.accessibilityDescription = tip
         item.button?.image = image
         item.button?.toolTip = tip
     }

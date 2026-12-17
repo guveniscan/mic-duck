@@ -19,15 +19,15 @@ cd mic-duck
 ./install.sh
 ```
 
-This builds `~/.local/bin/mic-duck`, starts it, and registers it to start at login. A microphone icon appears in the menu bar.
+This builds `~/.local/bin/mic-duck`, starts it, and registers it to start at login. A duck icon appears in the menu bar.
 
 ## Menu bar
 
 | Icon | Meaning |
 |---|---|
-| Mic outline | Watching the microphone |
-| Filled mic | Mic is on, volume lowered |
-| Mic with a slash | Paused |
+| Duck outline | Watching the microphone |
+| Filled duck | Mic is on, volume lowered |
+| Duck with a slash | Paused |
 
 The menu lists the apps that have the mic open. Click one to **ignore** it, so its mic use no longer lowers the volume (click again to stop ignoring it). The input level meter in System Settings → Sound is ignored by default, because it keeps the mic open for as long as that pane is showing.
 
